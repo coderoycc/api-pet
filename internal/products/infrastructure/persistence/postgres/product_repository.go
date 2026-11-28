@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"math"
 	"strings"
@@ -59,7 +60,7 @@ func (productPresentationModel) TableName() string {
 type productImageModel struct {
 	ID        uuid.UUID `gorm:"type:uuid;primaryKey"`
 	ProductID uuid.UUID `gorm:"type:uuid;not null;index"`
-	URL       string    `gorm:"type:varchar(500);not null"`
+	URL       string    `gorm:"type:text;not null"`
 	Alt       string    `gorm:"type:varchar(255)"`
 	IsPrimary bool      `gorm:"default:false"`
 }
@@ -189,6 +190,15 @@ func (r *productRepository) GetAll(ctx context.Context, page, limit int, filters
 func (r *productRepository) Update(ctx context.Context, product *domain.Product) error {
 	model := toProductModel(product)
 
+	tagsSlice := model.Tags
+	if tagsSlice == nil {
+		tagsSlice = []string{}
+	}
+	tagsJSON, err := json.Marshal(tagsSlice)
+	if err != nil {
+		return err
+	}
+
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		err := tx.Model(&productModel{}).Where("id = ?", product.ID).Updates(map[string]interface{}{
 			"sku":          model.SKU,
@@ -204,7 +214,7 @@ func (r *productRepository) Update(ctx context.Context, product *domain.Product)
 			"unit":         model.Unit,
 			"status":       model.Status,
 			"supplier_id":  model.SupplierID,
-			"tags":         model.Tags,
+			"tags":         string(tagsJSON),
 			"updated_at":   time.Now(),
 		}).Error
 		if err != nil {
@@ -214,22 +224,27 @@ func (r *productRepository) Update(ctx context.Context, product *domain.Product)
 			return err
 		}
 
-		// Reemplazar imágenes por simplicidad o manejar individualmente
-		if len(model.Images) > 0 {
+		// Solo sincronizar imágenes si fueron modificadas (product.Images != nil)
+		if product.Images != nil {
 			if err := tx.Where("product_id = ?", product.ID).Delete(&productImageModel{}).Error; err != nil {
 				return err
 			}
-			if err := tx.Create(&model.Images).Error; err != nil {
-				return err
+			if len(model.Images) > 0 {
+				if err := tx.Create(&model.Images).Error; err != nil {
+					return err
+				}
 			}
 		}
 
-		if len(model.Presentations) > 0 {
+		// Solo sincronizar presentaciones si fueron modificadas (product.Presentations != nil)
+		if product.Presentations != nil {
 			if err := tx.Where("product_id = ?", product.ID).Delete(&productPresentationModel{}).Error; err != nil {
 				return err
 			}
-			if err := tx.Create(&model.Presentations).Error; err != nil {
-				return err
+			if len(model.Presentations) > 0 {
+				if err := tx.Create(&model.Presentations).Error; err != nil {
+					return err
+				}
 			}
 		}
 
