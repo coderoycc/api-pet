@@ -171,7 +171,7 @@ func (s *ProductService) UpdateProduct(ctx context.Context, id uuid.UUID, dto *P
 	}
 
 	if dto.Images != nil {
-		var images []domain.ProductImage
+		images := make([]domain.ProductImage, 0, len(dto.Images))
 		for _, img := range dto.Images {
 			images = append(images, domain.ProductImage{
 				ID:        uuid.New(),
@@ -182,10 +182,13 @@ func (s *ProductService) UpdateProduct(ctx context.Context, id uuid.UUID, dto *P
 			})
 		}
 		product.Images = images
+	} else {
+		// No se modificaron imágenes: nil indica al repositorio no tocar product_images
+		product.Images = nil
 	}
 
 	if dto.Presentations != nil {
-		var presentations []domain.ProductPresentation
+		presentations := make([]domain.ProductPresentation, 0, len(dto.Presentations))
 		for _, p := range dto.Presentations {
 			factor := p.ConversionFactor
 			if factor <= 0 {
@@ -214,6 +217,9 @@ func (s *ProductService) UpdateProduct(ctx context.Context, id uuid.UUID, dto *P
 			})
 		}
 		product.Presentations = presentations
+	} else {
+		// No se modificaron presentaciones: nil indica al repositorio no tocar product_presentations
+		product.Presentations = nil
 	}
 
 	product.UpdatedAt = time.Now()
