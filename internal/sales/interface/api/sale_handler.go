@@ -30,7 +30,11 @@ func getUserInfo(c fiber.Ctx) (uuid.UUID, string) {
 				userID = parsed
 			}
 		}
-		if email, ok := userClaims["email"].(string); ok && email != "" {
+		if name, ok := userClaims["name"].(string); ok && name != "" {
+			userName = name
+		} else if fullName, ok := userClaims["full_name"].(string); ok && fullName != "" {
+			userName = fullName
+		} else if email, ok := userClaims["email"].(string); ok && email != "" {
 			userName = email
 		}
 	}
@@ -48,7 +52,10 @@ func (h *SaleHandler) ProcessSale(c fiber.Ctx) error {
 
 	res, err := h.service.ProcessSale(c.Context(), &dto, userID, userName)
 	if err != nil {
-		if errors.Is(err, domain.ErrEmptyCart) || errors.Is(err, domain.ErrInvalidPayment) {
+		if errors.Is(err, domain.ErrEmptyCart) ||
+			errors.Is(err, domain.ErrInvalidPayment) ||
+			errors.Is(err, domain.ErrInvalidPaymentMethod) ||
+			errors.Is(err, domain.ErrInvalidSaleItem) {
 			return c.Status(fiber.StatusBadRequest).JSON(application.BaseResponse{Message: err.Error()})
 		}
 		if errors.Is(err, domain.ErrInsufficientStock) {
@@ -114,4 +121,37 @@ func (h *SaleHandler) GetMetrics(c fiber.Ctx) error {
 	return c.Status(fiber.StatusOK).JSON(application.BaseResponse{
 		Data: res,
 	})
+}
+
+func (h *SaleHandler) GetSaleReceiptPDF(c fiber.Ctx) error {
+	id, err := uuid.Parse(c.Params("id"))
+	if err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(application.BaseResponse{Message: "ID de venta inválido"})
+	}
+
+	format := c.Query("format", "ticket")
+	download := c.Query("download", "false") == "true"
+
+	pdfBytes, invoiceNumber, err := h.service.GenerateReceiptPDF(c.Context(), id, format)
+	if err != nil {
+		if errors.Is(err, domain.ErrSaleNotFound) {
+			return c.Status(fiber.StatusNotFound).JSON(application.BaseResponse{Message: err.Error()})
+		}
+		return c.Status(fiber.StatusInternalServerError).JSON(application.BaseResponse{Message: "Error generando recibo PDF: " + err.Error()})
+	}
+
+	filename := "ticket-" + invoiceNumber + ".pdf"
+	if invoiceNumber == "" {
+		filename = "ticket-" + id.String()[:8] + ".pdf"
+	}
+
+	disposition := "inline"
+	if download {
+		disposition = "attachment"
+	}
+
+	c.Set("Content-Type", "application/pdf")
+	c.Set("Content-Disposition", disposition+`; filename="`+filename+`"`)
+	c.Set("Cache-Control", "no-store")
+	return c.Send(pdfBytes)
 }

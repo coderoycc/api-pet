@@ -68,15 +68,19 @@ func AutoMigrate(db *gorm.DB) error {
 }
 
 func (r *saleRepository) Create(ctx context.Context, sale *domain.Sale) error {
+	return r.CreateTx(ctx, r.db, sale)
+}
+
+func (r *saleRepository) CreateTx(ctx context.Context, tx *gorm.DB, sale *domain.Sale) error {
 	var nextval int
-	if err := r.db.WithContext(ctx).Raw("SELECT nextval('sale_invoice_seq')").Scan(&nextval).Error; err != nil {
+	if err := tx.WithContext(ctx).Raw("SELECT nextval('sale_invoice_seq')").Scan(&nextval).Error; err != nil {
 		return err
 	}
 
 	sale.InvoiceNumber = fmt.Sprintf("FAC-%d-%04d", time.Now().Year(), nextval)
 
 	model := toSaleModel(sale)
-	return r.db.WithContext(ctx).Create(&model).Error
+	return tx.WithContext(ctx).Create(&model).Error
 }
 
 func (r *saleRepository) GetByID(ctx context.Context, id uuid.UUID) (*domain.Sale, error) {

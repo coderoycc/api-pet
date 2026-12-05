@@ -142,7 +142,10 @@ func (r *inventoryRepository) UpdateBatchQuantity(ctx context.Context, id uuid.U
 
 func (r *inventoryRepository) GetAvailableBatchesForProduct(ctx context.Context, productID uuid.UUID) ([]*domain.InventoryBatch, error) {
 	var models []inventoryBatchModel
-	err := r.db.WithContext(ctx).Where("product_id = ? AND quantity > 0", productID).Order("created_at ASC").Find(&models).Error
+	err := r.db.WithContext(ctx).
+		Where("product_id = ? AND quantity > 0", productID).
+		Order("expiration_date ASC NULLS LAST, created_at ASC").
+		Find(&models).Error
 	if err != nil {
 		return nil, err
 	}
