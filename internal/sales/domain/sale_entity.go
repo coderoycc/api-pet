@@ -8,10 +8,12 @@ import (
 )
 
 var (
-	ErrSaleNotFound      = errors.New("venta no encontrada")
-	ErrInsufficientStock = errors.New("stock insuficiente para completar la venta")
-	ErrEmptyCart         = errors.New("el carrito de venta no puede estar vacío")
-	ErrInvalidPayment    = errors.New("el monto pagado es inferior al total de la venta")
+	ErrSaleNotFound         = errors.New("venta no encontrada")
+	ErrInsufficientStock    = errors.New("stock insuficiente para completar la venta")
+	ErrEmptyCart            = errors.New("el carrito de venta no puede estar vacío")
+	ErrInvalidPayment       = errors.New("el monto pagado es inferior al total de la venta")
+	ErrInvalidPaymentMethod = errors.New("método de pago inválido")
+	ErrInvalidSaleItem      = errors.New("ítem de venta inválido")
 )
 
 type PaymentMethod string
