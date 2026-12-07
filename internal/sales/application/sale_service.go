@@ -44,6 +44,7 @@ func NewSaleService(
 type lockedProductRow struct {
 	ID       uuid.UUID
 	Quantity float64
+	Cost     float64
 	Name     string
 	SKU      string
 	Unit     string
@@ -52,27 +53,34 @@ type lockedProductRow struct {
 type lockedBatchRow struct {
 	ID          uuid.UUID
 	BatchNumber string
-	Quantity    int
+	Quantity    float64
 }
 
 type txInventoryLogRow struct {
-	ID            uuid.UUID  `gorm:"column:id"`
-	ProductID     uuid.UUID  `gorm:"column:product_id"`
-	ProductName   string     `gorm:"column:product_name"`
-	BatchID       *uuid.UUID `gorm:"column:batch_id"`
-	BatchNumber   *string    `gorm:"column:batch_number"`
-	SKU           string     `gorm:"column:sku"`
-	Type          string     `gorm:"column:type"`
-	Quantity      int        `gorm:"column:quantity"`
-	PreviousStock int        `gorm:"column:previous_stock"`
-	NewStock      int        `gorm:"column:new_stock"`
-	Reason        string     `gorm:"column:reason"`
-	ReasonType    *string    `gorm:"column:reason_type"`
-	UserID        string     `gorm:"column:user_id"`
-	UserName      string     `gorm:"column:user_name"`
-	Notes         *string    `gorm:"column:notes"`
-	CreatedAt     time.Time  `gorm:"column:created_at"`
-	Undoable      bool       `gorm:"column:undoable"`
+	ID              uuid.UUID  `gorm:"column:id"`
+	ProductID       uuid.UUID  `gorm:"column:product_id"`
+	ProductName     string     `gorm:"column:product_name"`
+	Unit            string     `gorm:"column:unit"`
+	BatchID         *uuid.UUID `gorm:"column:batch_id"`
+	BatchNumber     *string    `gorm:"column:batch_number"`
+	SKU             string     `gorm:"column:sku"`
+	Type            string     `gorm:"column:type"`
+	Quantity        float64    `gorm:"column:quantity"`
+	PreviousStock   float64    `gorm:"column:previous_stock"`
+	NewStock        float64    `gorm:"column:new_stock"`
+	UnitCost        float64    `gorm:"column:unit_cost"`
+	TotalCost       float64    `gorm:"column:total_cost"`
+	BalanceCost     float64    `gorm:"column:balance_cost"`
+	ReferenceID     *uuid.UUID `gorm:"column:reference_id"`
+	ReferenceType   *string    `gorm:"column:reference_type"`
+	ReferenceNumber *string    `gorm:"column:reference_number"`
+	Reason          string     `gorm:"column:reason"`
+	ReasonType      *string    `gorm:"column:reason_type"`
+	UserID          string     `gorm:"column:user_id"`
+	UserName        string     `gorm:"column:user_name"`
+	Notes           *string    `gorm:"column:notes"`
+	CreatedAt       time.Time  `gorm:"column:created_at"`
+	Undoable        bool       `gorm:"column:undoable"`
 }
 
 func (txInventoryLogRow) TableName() string {
@@ -268,7 +276,7 @@ func (s *SaleService) ProcessSale(ctx context.Context, dto *SaleCreateDto, userI
 		for _, pid := range productIDs {
 			var row lockedProductRow
 			if err := tx.Raw(
-				"SELECT id, quantity, name, sku, unit FROM products WHERE id = ? FOR UPDATE",
+				"SELECT id, quantity, cost, name, sku, COALESCE(unit, '') AS unit FROM products WHERE id = ? FOR UPDATE",
 				pid,
 			).Scan(&row).Error; err != nil {
 				return err
@@ -322,19 +330,23 @@ func (s *SaleService) ProcessSale(ctx context.Context, dto *SaleCreateDto, userI
 				return err
 			}
 
-			remainingToDeduct := int(math.Ceil(item.BaseQuantity))
+			remainingToDeduct := roundStock(item.BaseQuantity)
 			var lastBatchID *uuid.UUID
 			var lastBatchNumber *string
 
 			for _, b := range batches {
-				if remainingToDeduct <= 0 {
+				if remainingToDeduct <= 1e-9 {
 					break
 				}
 				toTake := b.Quantity
 				if remainingToDeduct < toTake {
 					toTake = remainingToDeduct
 				}
-				updatedBatchQty := b.Quantity - toTake
+				toTake = roundStock(toTake)
+				updatedBatchQty := roundStock(b.Quantity - toTake)
+				if updatedBatchQty < 0 {
+					updatedBatchQty = 0
+				}
 				if err := tx.Table("inventory_batches").
 					Where("id = ?", b.ID).
 					Updates(map[string]any{
@@ -343,37 +355,48 @@ func (s *SaleService) ProcessSale(ctx context.Context, dto *SaleCreateDto, userI
 					}).Error; err != nil {
 					return err
 				}
-				remainingToDeduct -= toTake
+				remainingToDeduct = roundStock(remainingToDeduct - toTake)
 				batchIDCopy := b.ID
 				batchNumCopy := b.BatchNumber
 				lastBatchID = &batchIDCopy
 				lastBatchNumber = &batchNumCopy
 			}
 
-			// Asentar movimiento en Kardex dentro de la misma transacción `tx`
+			// Asentar movimiento en Kardex Valorizado dentro de la misma transacción `tx`
 			reason := fmt.Sprintf("Venta en mostrador Factura %s", sale.InvoiceNumber)
 			reasonType := "sale"
+			refType := "sale"
+			saleIDCopy := sale.ID
+			invoiceCopy := sale.InvoiceNumber
+			unitCost := math.Round(row.Cost*10000) / 10000
 			notes := fmt.Sprintf("Venta de %.3g %s (%.3g %s base) a cliente %s",
 				item.Quantity, item.PresentationName, item.BaseQuantity, row.Unit, sale.CustomerName)
 
 			kardexRow := txInventoryLogRow{
-				ID:            uuid.New(),
-				ProductID:     row.ID,
-				ProductName:   row.Name,
-				BatchID:       lastBatchID,
-				BatchNumber:   lastBatchNumber,
-				SKU:           row.SKU,
-				Type:          string(inventoryDomain.LogTypeOutbound),
-				Quantity:      int(math.Ceil(item.BaseQuantity)),
-				PreviousStock: int(math.Round(oldStock)),
-				NewStock:      int(math.Round(newStock)),
-				Reason:        reason,
-				ReasonType:    &reasonType,
-				UserID:        userID.String(),
-				UserName:      userName,
-				Notes:         &notes,
-				CreatedAt:     now,
-				Undoable:      true,
+				ID:              uuid.New(),
+				ProductID:       row.ID,
+				ProductName:     row.Name,
+				Unit:            row.Unit,
+				BatchID:         lastBatchID,
+				BatchNumber:     lastBatchNumber,
+				SKU:             row.SKU,
+				Type:            string(inventoryDomain.LogTypeOutbound),
+				Quantity:        roundStock(item.BaseQuantity),
+				PreviousStock:   roundStock(oldStock),
+				NewStock:        roundStock(newStock),
+				UnitCost:        unitCost,
+				TotalCost:       math.Round(item.BaseQuantity*unitCost*100) / 100,
+				BalanceCost:     unitCost,
+				ReferenceID:     &saleIDCopy,
+				ReferenceType:   &refType,
+				ReferenceNumber: &invoiceCopy,
+				Reason:          reason,
+				ReasonType:      &reasonType,
+				UserID:          userID.String(),
+				UserName:        userName,
+				Notes:           &notes,
+				CreatedAt:       now,
+				Undoable:        false,
 			}
 
 			if err := tx.Create(&kardexRow).Error; err != nil {

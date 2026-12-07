@@ -1,6 +1,7 @@
 package inventory
 
 import (
+	auditDomain "api-go/internal/audit/domain"
 	"api-go/internal/inventory/application"
 	"api-go/internal/inventory/domain"
 	postgres "api-go/internal/inventory/infrastructure/persistence/postgres"
@@ -17,6 +18,7 @@ func RegisterInventory(
 	authMiddleware fiber.Handler,
 	roleMiddleware fiber.Handler,
 	productRepo productDomain.ProductRepository,
+	auditService auditDomain.AuditService,
 ) domain.InventoryRepository {
 	err := postgres.AutoMigrate(db)
 	if err != nil {
@@ -24,7 +26,7 @@ func RegisterInventory(
 	}
 
 	repo := postgres.NewInventoryRepository(db)
-	service := application.NewInventoryService(repo, productRepo)
+	service := application.NewInventoryService(repo, productRepo, auditService, db)
 	handler := api.NewInventoryHandler(service)
 
 	api.RegisterRoutes(router, handler, authMiddleware, roleMiddleware)

@@ -139,90 +139,156 @@ func (s *PurchaseService) ReceivePurchase(ctx context.Context, id uuid.UUID, use
 
 	now := time.Now()
 
-	// Transacción atómica ACID
+	// Transacción atómica ACID real sobre `tx`
 	err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		type lockedProd struct {
+			ID       uuid.UUID
+			Name     string
+			SKU      string
+			Unit     string
+			Quantity float64
+			Cost     float64
+		}
+		type txBatchRow struct {
+			ID          uuid.UUID  `gorm:"column:id"`
+			ProductID   uuid.UUID  `gorm:"column:product_id"`
+			BatchNumber string     `gorm:"column:batch_number"`
+			Quantity    float64    `gorm:"column:quantity"`
+			Cost        *float64   `gorm:"column:cost"`
+			SupplierID  *uuid.UUID `gorm:"column:supplier_id"`
+			CreatedAt   time.Time  `gorm:"column:created_at"`
+			UpdatedAt   time.Time  `gorm:"column:updated_at"`
+		}
+		type txKardexRow struct {
+			ID              uuid.UUID  `gorm:"column:id"`
+			ProductID       uuid.UUID  `gorm:"column:product_id"`
+			ProductName     string     `gorm:"column:product_name"`
+			Unit            string     `gorm:"column:unit"`
+			BatchID         *uuid.UUID `gorm:"column:batch_id"`
+			BatchNumber     *string    `gorm:"column:batch_number"`
+			SKU             string     `gorm:"column:sku"`
+			Type            string     `gorm:"column:type"`
+			Quantity        float64    `gorm:"column:quantity"`
+			PreviousStock   float64    `gorm:"column:previous_stock"`
+			NewStock        float64    `gorm:"column:new_stock"`
+			UnitCost        float64    `gorm:"column:unit_cost"`
+			TotalCost       float64    `gorm:"column:total_cost"`
+			BalanceCost     float64    `gorm:"column:balance_cost"`
+			ReferenceID     *uuid.UUID `gorm:"column:reference_id"`
+			ReferenceType   *string    `gorm:"column:reference_type"`
+			ReferenceNumber *string    `gorm:"column:reference_number"`
+			Reason          string     `gorm:"column:reason"`
+			ReasonType      *string    `gorm:"column:reason_type"`
+			UserID          string     `gorm:"column:user_id"`
+			UserName        string     `gorm:"column:user_name"`
+			Notes           *string    `gorm:"column:notes"`
+			CreatedAt       time.Time  `gorm:"column:created_at"`
+			Undoable        bool       `gorm:"column:undoable"`
+		}
+
 		for _, item := range purchase.Items {
-			product, err := s.productRepo.GetByID(ctx, item.ProductID)
-			if err != nil {
+			var prod lockedProd
+			if err := tx.Raw(
+				"SELECT id, name, sku, COALESCE(unit, '') AS unit, quantity, cost FROM products WHERE id = ? FOR UPDATE",
+				item.ProductID,
+			).Scan(&prod).Error; err != nil {
 				return err
 			}
+			if prod.ID == uuid.Nil {
+				return fmt.Errorf("producto no encontrado: %s", item.ProductID)
+			}
 
-			oldStock := product.Quantity
-			oldCost := product.Cost
-			qtyIn := float64(item.Quantity)
-			unitCostIn := item.UnitCost
+			oldStock := math.Round(prod.Quantity*1000) / 1000
+			oldCost := prod.Cost
+			qtyIn := math.Round(float64(item.Quantity)*1000) / 1000
+			unitCostIn := math.Round(item.UnitCost*10000) / 10000
 
-			newStock := oldStock + qtyIn
+			newStock := math.Round((oldStock+qtyIn)*1000) / 1000
 
-			// Cálculo del Costo Promedio Ponderado (CPP):
-			// Si no había stock previo o era <= 0, el nuevo costo es el de esta compra.
-			// De lo contrario, se pondera el valor total previo con el valor ingresado.
+			// Cálculo del Costo Promedio Ponderado (CPP) con 4 decimales
 			var newCPP float64
 			if oldStock <= 0 {
 				newCPP = unitCostIn
 			} else {
 				totalVal := (oldStock * oldCost) + (qtyIn * unitCostIn)
-				newCPP = totalVal / newStock
+				newCPP = math.Round((totalVal/newStock)*10000) / 10000
 			}
 
-			// Actualizar producto en unidad base
-			product.Quantity = newStock
-			product.Cost = math.Round(newCPP*10000) / 10000 // 4 decimales para precisión contable
-			if err := s.productRepo.Update(ctx, product); err != nil {
+			// 1. Actualizar producto dentro de `tx`
+			if err := tx.Table("products").Where("id = ?", prod.ID).Updates(map[string]any{
+				"quantity":   newStock,
+				"cost":       newCPP,
+				"updated_at": now,
+			}).Error; err != nil {
 				return err
 			}
 
-			// Crear o registrar lote para FEFO / FIFO
-			batchNumber := fmt.Sprintf("LOTE-%s-%s", purchase.Number, product.SKU)
-			batch := &inventoryDomain.InventoryBatch{
-				ID:          uuid.New(),
-				ProductID:   product.ID,
+			// 2. Crear lote de inventario dentro de `tx`
+			batchID := uuid.New()
+			batchNumber := fmt.Sprintf("LOTE-%s-%s", purchase.Number, prod.SKU)
+			supplierIDCopy := purchase.SupplierID
+			costCopy := unitCostIn
+			if err := tx.Table("inventory_batches").Create(&txBatchRow{
+				ID:          batchID,
+				ProductID:   prod.ID,
 				BatchNumber: batchNumber,
-				Quantity:    item.Quantity,
-				Cost:        &unitCostIn,
-				SupplierID:  &purchase.SupplierID,
+				Quantity:    qtyIn,
+				Cost:        &costCopy,
+				SupplierID:  &supplierIDCopy,
 				CreatedAt:   now,
 				UpdatedAt:   now,
-			}
-			if err := s.inventoryRepo.CreateBatch(ctx, batch); err != nil {
+			}).Error; err != nil {
 				return err
 			}
 
-			// Registrar movimiento de Entrada en Kardex (Regla de Oro de Inventarios)
+			// 3. Registrar movimiento de Entrada en Kardex Valorizado dentro de `tx`
 			reason := fmt.Sprintf("Recepción Orden de Compra %s", purchase.Number)
 			reasonType := "purchase"
-			notes := fmt.Sprintf("Ingreso de mercadería por orden de compra. Proveedor: %s. Almacén: %s", purchase.SupplierName, purchase.WarehouseName)
+			refType := "purchase"
+			refID := purchase.ID
+			refNum := purchase.Number
+			notes := fmt.Sprintf("Ingreso por orden de compra %s. Proveedor: %s. Almacén: %s", purchase.Number, purchase.SupplierName, purchase.WarehouseName)
 
-			kardexLog := &inventoryDomain.InventoryLog{
-				ID:            uuid.New(),
-				ProductID:     product.ID,
-				ProductName:   product.Name,
-				BatchID:       &batch.ID,
-				BatchNumber:   &batch.BatchNumber,
-				SKU:           product.SKU,
-				Type:          inventoryDomain.LogTypeInbound,
-				Quantity:      item.Quantity,
-				PreviousStock: int(math.Round(oldStock)),
-				NewStock:      int(math.Round(newStock)),
-				Reason:        reason,
-				ReasonType:    &reasonType,
-				UserID:        userID,
-				UserName:      userName,
-				Notes:         &notes,
-				CreatedAt:     now,
-				Undoable:      false,
-			}
-			if err := s.inventoryRepo.CreateLog(ctx, kardexLog); err != nil {
+			if err := tx.Table("inventory_logs").Create(&txKardexRow{
+				ID:              uuid.New(),
+				ProductID:       prod.ID,
+				ProductName:     prod.Name,
+				Unit:            prod.Unit,
+				BatchID:         &batchID,
+				BatchNumber:     &batchNumber,
+				SKU:             prod.SKU,
+				Type:            string(inventoryDomain.LogTypeInbound),
+				Quantity:        qtyIn,
+				PreviousStock:   oldStock,
+				NewStock:        newStock,
+				UnitCost:        unitCostIn,
+				TotalCost:       math.Round(qtyIn*unitCostIn*100) / 100,
+				BalanceCost:     newCPP,
+				ReferenceID:     &refID,
+				ReferenceType:   &refType,
+				ReferenceNumber: &refNum,
+				Reason:          reason,
+				ReasonType:      &reasonType,
+				UserID:          userID,
+				UserName:        userName,
+				Notes:           &notes,
+				CreatedAt:       now,
+				Undoable:        false,
+			}).Error; err != nil {
 				return err
 			}
 		}
 
-		// Actualizar estado de la Orden de Compra
+		// 4. Actualizar estado de la Orden de Compra dentro de `tx`
 		purchase.Status = domain.PurchaseStatusReceived
 		purchase.ReceivedAt = &now
 		purchase.UpdatedAt = now
 
-		if err := s.repo.UpdateStatus(ctx, purchase); err != nil {
+		if err := tx.Table("purchases").Where("id = ?", purchase.ID).Updates(map[string]any{
+			"status":      string(purchase.Status),
+			"received_at": now,
+			"updated_at":  now,
+		}).Error; err != nil {
 			return err
 		}
 
