@@ -44,18 +44,48 @@ func getUserInfo(c fiber.Ctx) (string, string) {
 	return userID, userName
 }
 
-func (h *InventoryHandler) GetBatches(c fiber.Ctx) error {
-	productIDStr := c.Query("productId")
-	var productID *uuid.UUID
+func parseFlexibleDate(val *string) *time.Time {
+	if val == nil || strings.TrimSpace(*val) == "" {
+		return nil
+	}
+	str := strings.TrimSpace(*val)
+	if t, err := time.Parse("2006-01-02", str); err == nil {
+		return &t
+	}
+	if t, err := time.Parse(time.RFC3339, str); err == nil {
+		return &t
+	}
+	if t, err := time.Parse("2006-01-02T15:04:05", str); err == nil {
+		return &t
+	}
+	return nil
+}
 
-	if productIDStr != "" {
-		parsed, err := uuid.Parse(productIDStr)
-		if err == nil {
-			productID = &parsed
+func (h *InventoryHandler) GetBatches(c fiber.Ctx) error {
+	filters := &domain.BatchFilters{}
+
+	if productIDStr := c.Query("productId"); productIDStr != "" {
+		if parsed, err := uuid.Parse(productIDStr); err == nil {
+			filters.ProductID = &parsed
 		}
 	}
+	if supplierIDStr := c.Query("supplierId"); supplierIDStr != "" {
+		if parsed, err := uuid.Parse(supplierIDStr); err == nil {
+			filters.SupplierID = &parsed
+		}
+	}
+	if statusStr := c.Query("status"); statusStr != "" && statusStr != "all" {
+		st := domain.ExpiryStatus(statusStr)
+		filters.Status = &st
+	}
+	if onlyStockStr := c.Query("onlyWithStock"); onlyStockStr == "true" || onlyStockStr == "1" {
+		filters.OnlyWithStock = true
+	}
+	if search := c.Query("search"); search != "" {
+		filters.Search = search
+	}
 
-	batches, err := h.service.GetBatches(c.Context(), productID)
+	batches, err := h.service.GetBatches(c.Context(), filters)
 	if err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
 	}
@@ -63,9 +93,9 @@ func (h *InventoryHandler) GetBatches(c fiber.Ctx) error {
 }
 
 func (h *InventoryHandler) GetCriticalStock(c fiber.Ctx) error {
-	minStock := 5
+	minStock := 0.0
 	if minStr := c.Query("minStock"); minStr != "" {
-		if val, err := strconv.Atoi(minStr); err == nil {
+		if val, err := strconv.ParseFloat(minStr, 64); err == nil && val >= 0 {
 			minStock = val
 		}
 	}
@@ -85,7 +115,22 @@ func (h *InventoryHandler) GetMetrics(c fiber.Ctx) error {
 	return c.JSON(metrics)
 }
 
-func (h *InventoryHandler) GetLogs(c fiber.Ctx) error {
+func (h *InventoryHandler) GetAnalytics(c fiber.Ctx) error {
+	days := 30
+	if dStr := c.Query("days"); dStr != "" {
+		if val, err := strconv.Atoi(dStr); err == nil && val > 0 {
+			days = val
+		}
+	}
+
+	analytics, err := h.service.GetAnalytics(c.Context(), days)
+	if err != nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+	}
+	return c.JSON(analytics)
+}
+
+func parseLogFilters(c fiber.Ctx) *domain.InventoryFilters {
 	filters := &domain.InventoryFilters{}
 
 	if t := c.Query("type"); t != "" {
@@ -143,9 +188,28 @@ func (h *InventoryHandler) GetLogs(c fiber.Ctx) error {
 		filters.SortOrder = sortOrder
 	}
 
+	return filters
+}
+
+func (h *InventoryHandler) GetLogs(c fiber.Ctx) error {
+	filters := parseLogFilters(c)
 	result, err := h.service.GetLogs(c.Context(), filters)
 	if err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+	}
+	return c.JSON(result)
+}
+
+func (h *InventoryHandler) GetProductKardex(c fiber.Ctx) error {
+	productID, err := uuid.Parse(c.Params("productId"))
+	if err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "ID de producto inválido"})
+	}
+
+	filters := parseLogFilters(c)
+	result, err := h.service.GetProductKardex(c.Context(), productID, filters)
+	if err != nil {
+		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": err.Error()})
 	}
 	return c.JSON(result)
 }
@@ -184,19 +248,22 @@ func (h *InventoryHandler) QuickAdjust(c fiber.Ctx) error {
 }
 
 type inboundBodyRequest struct {
-	ProductID      uuid.UUID  `json:"productId"`
-	VariantID      *uuid.UUID `json:"variantId,omitempty"`
-	BatchID        *uuid.UUID `json:"batchId,omitempty"`
-	Quantity       int        `json:"quantity"`
-	Reason         string     `json:"reason"`
-	ReasonType     *string    `json:"reasonType,omitempty"`
-	Notes          *string    `json:"notes,omitempty"`
-	BatchNumber    *string    `json:"batchNumber,omitempty"`
-	ExpirationDate *string    `json:"expirationDate,omitempty"`
-	SupplierName   *string    `json:"supplierName,omitempty"`
-	InvoiceNumber  *string    `json:"invoiceNumber,omitempty"`
-	Cost           *float64   `json:"cost,omitempty"`
-	EstimatedCost  *float64   `json:"estimatedCost,omitempty"`
+	ProductID        uuid.UUID  `json:"productId"`
+	VariantID        *uuid.UUID `json:"variantId,omitempty"`
+	BatchID          *uuid.UUID `json:"batchId,omitempty"`
+	Quantity         float64    `json:"quantity"`
+	ConversionFactor *float64   `json:"conversionFactor,omitempty"`
+	PresentationName *string    `json:"presentationName,omitempty"`
+	Reason           string     `json:"reason"`
+	ReasonType       *string    `json:"reasonType,omitempty"`
+	Notes            *string    `json:"notes,omitempty"`
+	BatchNumber      *string    `json:"batchNumber,omitempty"`
+	ExpirationDate   *string    `json:"expirationDate,omitempty"`
+	SupplierID       *uuid.UUID `json:"supplierId,omitempty"`
+	SupplierName     *string    `json:"supplierName,omitempty"`
+	InvoiceNumber    *string    `json:"invoiceNumber,omitempty"`
+	Cost             *float64   `json:"cost,omitempty"`
+	EstimatedCost    *float64   `json:"estimatedCost,omitempty"`
 }
 
 func (h *InventoryHandler) RegisterInbound(c fiber.Ctx) error {
@@ -205,30 +272,21 @@ func (h *InventoryHandler) RegisterInbound(c fiber.Ctx) error {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Datos inválidos: " + err.Error()})
 	}
 
-	var parsedExpiration *time.Time
-	if req.ExpirationDate != nil && *req.ExpirationDate != "" {
-		str := strings.TrimSpace(*req.ExpirationDate)
-		if t, err := time.Parse("2006-01-02", str); err == nil {
-			parsedExpiration = &t
-		} else if t, err := time.Parse(time.RFC3339, str); err == nil {
-			parsedExpiration = &t
-		} else if t, err := time.Parse("2006-01-02T15:04:05", str); err == nil {
-			parsedExpiration = &t
-		}
-	}
-
 	op := domain.InboundOperation{
 		StockOperation: domain.StockOperation{
-			ProductID:  req.ProductID,
-			VariantID:  req.VariantID,
-			BatchID:    req.BatchID,
-			Quantity:   req.Quantity,
-			Reason:     req.Reason,
-			ReasonType: req.ReasonType,
-			Notes:      req.Notes,
+			ProductID:        req.ProductID,
+			VariantID:        req.VariantID,
+			BatchID:          req.BatchID,
+			Quantity:         req.Quantity,
+			ConversionFactor: req.ConversionFactor,
+			PresentationName: req.PresentationName,
+			Reason:           req.Reason,
+			ReasonType:       req.ReasonType,
+			Notes:            req.Notes,
 		},
 		BatchNumber:    req.BatchNumber,
-		ExpirationDate: parsedExpiration,
+		ExpirationDate: parseFlexibleDate(req.ExpirationDate),
+		SupplierID:     req.SupplierID,
 		SupplierName:   req.SupplierName,
 		InvoiceNumber:  req.InvoiceNumber,
 		Cost:           req.Cost,
@@ -259,6 +317,62 @@ func (h *InventoryHandler) RegisterOutbound(c fiber.Ctx) error {
 	return c.Status(fiber.StatusCreated).JSON(logs)
 }
 
+func (h *InventoryHandler) RegisterWaste(c fiber.Ctx) error {
+	var op domain.WasteOperation
+	if err := c.Bind().Body(&op); err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Datos inválidos: " + err.Error()})
+	}
+
+	userID, userName := getUserInfo(c)
+	logs, err := h.service.RegisterWaste(c.Context(), op, userID, userName)
+	if err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
+	}
+
+	return c.Status(fiber.StatusCreated).JSON(logs)
+}
+
+type customerReturnBodyRequest struct {
+	ProductID        uuid.UUID  `json:"productId"`
+	BatchID          *uuid.UUID `json:"batchId,omitempty"`
+	BatchNumber      *string    `json:"batchNumber,omitempty"`
+	ExpirationDate   *string    `json:"expirationDate,omitempty"`
+	Quantity         float64    `json:"quantity"`
+	ConversionFactor *float64   `json:"conversionFactor,omitempty"`
+	SaleID           *uuid.UUID `json:"saleId,omitempty"`
+	ReferenceNumber  *string    `json:"referenceNumber,omitempty"`
+	Reason           string     `json:"reason"`
+	Notes            *string    `json:"notes,omitempty"`
+}
+
+func (h *InventoryHandler) RegisterCustomerReturn(c fiber.Ctx) error {
+	var req customerReturnBodyRequest
+	if err := c.Bind().Body(&req); err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Datos inválidos: " + err.Error()})
+	}
+
+	op := domain.CustomerReturnOperation{
+		ProductID:        req.ProductID,
+		BatchID:          req.BatchID,
+		BatchNumber:      req.BatchNumber,
+		ExpirationDate:   parseFlexibleDate(req.ExpirationDate),
+		Quantity:         req.Quantity,
+		ConversionFactor: req.ConversionFactor,
+		SaleID:           req.SaleID,
+		ReferenceNumber:  req.ReferenceNumber,
+		Reason:           req.Reason,
+		Notes:            req.Notes,
+	}
+
+	userID, userName := getUserInfo(c)
+	log, err := h.service.RegisterCustomerReturn(c.Context(), op, userID, userName)
+	if err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
+	}
+
+	return c.Status(fiber.StatusCreated).JSON(log)
+}
+
 func (h *InventoryHandler) RegisterSupplierReturn(c fiber.Ctx) error {
 	var op domain.SupplierReturnOperation
 	if err := c.Bind().Body(&op); err != nil {
@@ -281,7 +395,8 @@ func (h *InventoryHandler) UndoLog(c fiber.Ctx) error {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "ID de registro inválido"})
 	}
 
-	log, err := h.service.UndoLog(c.Context(), logID)
+	userID, userName := getUserInfo(c)
+	log, err := h.service.UndoLog(c.Context(), logID, userID, userName)
 	if err != nil {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
 	}

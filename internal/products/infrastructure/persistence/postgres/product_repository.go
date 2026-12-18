@@ -299,17 +299,17 @@ func (r *productRepository) GetExpiringProducts(ctx context.Context, filters *do
 	}
 	cutoff := now.AddDate(0, 0, daysAhead)
 
-	query := r.db.WithContext(ctx).Model(&productBatchModel{}).
-		Joins("JOIN products ON products.id = product_batches.product_id").
-		Joins("LEFT JOIN suppliers ON suppliers.id = products.supplier_id").
-		Select("product_batches.*, products.name as product_name, products.sku as product_sku, products.category as product_category, products.unit as product_unit, suppliers.name as supplier_name").
-		Where("product_batches.expiration_date > ? AND product_batches.expiration_date <= ?", now, cutoff)
+	query := r.db.WithContext(ctx).Table("inventory_batches").
+		Joins("JOIN products ON products.id = inventory_batches.product_id").
+		Joins("LEFT JOIN suppliers ON suppliers.id = COALESCE(inventory_batches.supplier_id, products.supplier_id)").
+		Select("inventory_batches.id, inventory_batches.product_id, inventory_batches.batch_number, inventory_batches.expiration_date, inventory_batches.quantity, inventory_batches.supplier_id, products.name as product_name, products.sku as product_sku, products.category as product_category, products.unit as product_unit, COALESCE(suppliers.name, '') as supplier_name").
+		Where("inventory_batches.quantity > 0 AND inventory_batches.expiration_date IS NOT NULL AND inventory_batches.expiration_date <= ?", cutoff)
 
 	// Filtering
 	if filters != nil {
 		if filters.Search != "" {
 			search := "%" + strings.ToLower(filters.Search) + "%"
-			query = query.Where("LOWER(products.name) LIKE ? OR LOWER(products.sku) LIKE ? OR LOWER(product_batches.batch_number) LIKE ?", search, search, search)
+			query = query.Where("LOWER(products.name) LIKE ? OR LOWER(products.sku) LIKE ? OR LOWER(inventory_batches.batch_number) LIKE ?", search, search, search)
 		}
 		if filters.Category != "" {
 			query = query.Where("LOWER(products.category) = ?", strings.ToLower(filters.Category))
@@ -317,16 +317,21 @@ func (r *productRepository) GetExpiringProducts(ctx context.Context, filters *do
 	}
 
 	type resultStruct struct {
-		productBatchModel
-		ProductName      string
-		ProductSKU       string
-		ProductCategory  string
-		ProductUnit      string
-		SupplierName     string
+		ID              uuid.UUID
+		ProductID       uuid.UUID
+		BatchNumber     string
+		ExpirationDate  time.Time
+		Quantity        float64
+		SupplierID      *uuid.UUID
+		ProductName     string
+		ProductSKU      string
+		ProductCategory string
+		ProductUnit     string
+		SupplierName    string
 	}
 
 	var results []resultStruct
-	err := query.Find(&results).Error
+	err := query.Order("inventory_batches.expiration_date ASC").Find(&results).Error
 	if err != nil {
 		return nil, 0, err
 	}

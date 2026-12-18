@@ -131,7 +131,7 @@ func main() {
 	auditService := audit.RegisterAudit(apiV1, db, authMiddleware, roleMiddleware)
 	suppliers.RegisterSuppliers(apiV1, db, authMiddleware, roleMiddleware)
 	productRepo := products.RegisterProducts(apiV1, db, authMiddleware, roleMiddleware)
-	inventoryRepo := inventory.RegisterInventory(apiV1, db, authMiddleware, roleMiddleware, productRepo)
+	inventoryRepo := inventory.RegisterInventory(apiV1, db, authMiddleware, roleMiddleware, productRepo, auditService)
 	purchases.RegisterPurchases(apiV1, db, authMiddleware, roleMiddleware, productRepo, inventoryRepo, auditService)
 	customers.RegisterCustomers(apiV1, db, authMiddleware, roleMiddleware)
 	sales.RegisterSales(apiV1, db, authMiddleware, productRepo, inventoryRepo, auditService)
